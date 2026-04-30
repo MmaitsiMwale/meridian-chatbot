@@ -1,3 +1,15 @@
+---
+title: Meridian Electronics Support
+emoji: 🛒
+colorFrom: indigo
+colorTo: purple
+sdk: gradio
+sdk_version: "6.0.0"
+python_version: "3.11"
+app_file: app.py
+pinned: false
+---
+
 # Meridian Electronics Support Bot
 
 AI-powered customer support chatbot for Meridian Electronics. Connects to an
