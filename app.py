@@ -150,6 +150,9 @@ def handle_message(user_message: str, history: list[dict]) -> str:
             logger.info("Tool call: %s(%s)", tool_name, tool_args)
             try:
                 result = run_async(mcp.call_tool(tool_name, tool_args))
+                logger.info(
+                    "Tool ok: %s returned %d chars", tool_name, len(result or "")
+                )
             except Exception as e:  # noqa: BLE001 -- surface to LLM, don't crash chat
                 logger.exception("Tool %s raised", tool_name)
                 result = json.dumps({"error": True, "message": str(e)})

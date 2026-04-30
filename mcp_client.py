@@ -17,6 +17,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
+import time
 from contextlib import AsyncExitStack
 from typing import Any
 
@@ -111,22 +113,56 @@ def _flatten_content(blocks: list[Any]) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Sync bridge for Gradio handlers.
+# Sync bridge for Gradio handlers (HF-safe).
 # ---------------------------------------------------------------------------
-# Gradio's standard handlers are sync. Rather than maintain a long-lived
-# event loop per session (which gets fiddly on HF Spaces), we open a fresh
-# session per request. The MCP server is stateless from our perspective
-# (auth lives inside tool calls), so this is safe.
+# Gradio runs `handle_message` on worker threads. MCP's ClientSession and
+# httpx transports are bound to the event loop they were created on. Mixing
+# `asyncio.run()` / `get_event_loop().run_until_complete()` across threads
+# reuses a session on the wrong loop → flaky tool calls and asyncio
+# "Invalid file descriptor" noise during GC. All MCP coroutines run on one
+# dedicated background loop instead.
 
-def run_async(coro):
-    """Run a coroutine from sync code, creating a loop if needed."""
-    try:
-        loop = asyncio.get_event_loop()
-        if loop.is_running():
-            # Already inside a loop (e.g. Jupyter); use a new one in a thread
-            import concurrent.futures
-            with concurrent.futures.ThreadPoolExecutor() as pool:
-                return pool.submit(asyncio.run, coro).result()
-        return loop.run_until_complete(coro)
-    except RuntimeError:
-        return asyncio.run(coro)
+_async_lock = threading.Lock()
+_async_loop: asyncio.AbstractEventLoop | None = None
+_async_thread: threading.Thread | None = None
+
+
+def _loop_worker() -> None:
+    global _async_loop
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    _async_loop = loop
+    loop.run_forever()
+
+
+def _ensure_async_loop() -> asyncio.AbstractEventLoop:
+    """Start (once) a daemon thread whose only job is to host the MCP loop."""
+    global _async_thread
+    with _async_lock:
+        if _async_loop is not None:
+            return _async_loop
+        # Avoid double-start: _async_loop is assigned slightly after t.start().
+        if _async_thread is None:
+            t = threading.Thread(
+                target=_loop_worker,
+                name="meridian-mcp-async",
+                daemon=True,
+            )
+            t.start()
+            _async_thread = t
+    deadline = time.monotonic() + 15.0
+    while _async_loop is None and time.monotonic() < deadline:
+        time.sleep(0.005)
+    if _async_loop is None:
+        raise RuntimeError("MCP async worker thread failed to start")
+    return _async_loop
+
+
+def run_async(coro, *, timeout: float = 180.0):
+    """
+    Schedule *coro* on the dedicated MCP event loop and wait for the result.
+    Safe from any OS thread (including Gradio's pool).
+    """
+    loop = _ensure_async_loop()
+    fut = asyncio.run_coroutine_threadsafe(coro, loop)
+    return fut.result(timeout=timeout)
