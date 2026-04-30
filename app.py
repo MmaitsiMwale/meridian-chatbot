@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from typing import Any
 
 import gradio as gr
 from dotenv import load_dotenv
@@ -39,6 +40,50 @@ logger = logging.getLogger("meridian.app")
 load_dotenv()
 
 MAX_TOOL_ITERATIONS = 6  # Safety net against runaway tool loops.
+
+
+def _content_to_plain_text(content: Any) -> str:
+    """
+    Gradio 6+ stores chat messages as OpenAI-like dicts but often normalizes
+    `content` to a list of blocks, e.g. [{"type": "text", "text": "..."}].
+    OpenRouter expects string `content` for plain text turns; passing Gradio's
+    structure or extra keys (metadata, options) can break the API or the model.
+    """
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict):
+                if block.get("type") == "text" and "text" in block:
+                    parts.append(str(block["text"]))
+                elif "text" in block:
+                    parts.append(str(block["text"]))
+            else:
+                parts.append(str(block))
+        return "\n".join(parts)
+    if isinstance(content, dict) and "text" in content:
+        return str(content["text"])
+    return str(content)
+
+
+def _history_for_llm(history: list[Any]) -> list[dict[str, Any]]:
+    """Keep only role + string content for the chat completion API."""
+    out: list[dict[str, Any]] = []
+    for raw in history:
+        if not isinstance(raw, dict):
+            continue
+        role = raw.get("role")
+        if role not in ("user", "assistant", "system"):
+            continue
+        out.append(
+            {"role": role, "content": _content_to_plain_text(raw.get("content"))}
+        )
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -59,14 +104,15 @@ logger.info("Loaded %d tools from MCP server", len(TOOLS))
 
 def handle_message(user_message: str, history: list[dict]) -> str:
     """
-    history is Gradio's openai-style message list (role/content dicts).
-    We prepend the system prompt, append the new user message, then run the
-    tool loop until the model returns a final text response.
+    history is Gradio's message list (may include normalized content blocks).
+    We coerce to OpenAI-style string messages, prepend system prompt, append
+    the new user message, then run the tool loop until the model returns text.
     """
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-    # Gradio gives us prior turns as {"role": ..., "content": ...} dicts.
-    messages.extend(history)
-    messages.append({"role": "user", "content": user_message})
+    messages.extend(_history_for_llm(history))
+    messages.append(
+        {"role": "user", "content": _content_to_plain_text(user_message)}
+    )
 
     for iteration in range(MAX_TOOL_ITERATIONS):
         msg = llm.chat(messages=messages, tools=TOOLS)
